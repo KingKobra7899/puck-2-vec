@@ -4,4 +4,5 @@ puck2vec.pth
 /img
 /testing.ipynb
 /tracking
+/tracking_v2
 /__pycache__

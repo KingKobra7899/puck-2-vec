@@ -3,4 +3,6 @@ fastparquet
 torch
 matplotlib
 seaborn
-visualtorchscikit-learn
+visualtorch
+scikit-learn
+hockey_rink
