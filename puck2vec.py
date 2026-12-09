@@ -47,10 +47,13 @@ class Puck2Vec(nn.Module):
             trans_layers,
         )
 
-    def encode(self, player_x, player_y, off, player_dxs, player_dys):
+    def encode(self, player_x, player_y, off, player_dxs, player_dys, exists=None, look_exists=None):
+        # exists: bool, shaped (batch, n_frames, players_frame) like player_x; False where a slot holds no player,
+        #   so that slot's tokens are padding and nothing attends to them
+        # look_exists: bool, same shape; False where the move to the next frame isn't one player's (defaults to exists)
         pos_token = self.position_mlp(
             torch.stack([player_x, player_y, off], -1)
-        )  # z_{t,k}
+        )  # one position token per player per frame
         lookahead_token = self.lookahead_mlp(
             torch.stack(
                 [
@@ -62,36 +65,41 @@ class Puck2Vec(nn.Module):
                 ],
                 -1,
             )
-        )  # u_{t,k}
+        )  # one lookahead token per player per frame
         init_token = self.init_mlp(
             torch.stack([player_x[:, 0], player_y[:, 0], off[:, 0]], -1)
-        )  # r_k
+        )  # one init token per player, from the first frame
         frame = torch.stack([pos_token, lookahead_token], 3).flatten(
             2, 3
-        )  # [pos_1, look_1, ...]
-        seq = torch.cat([init_token, frame.flatten(1, 2)], 1)  # K + 2TK tokens
+        )  # per frame: player 1's position, player 1's lookahead, player 2's position, ...
+        seq = torch.cat([init_token, frame.flatten(1, 2)], 1)  # players_frame init tokens, then 2 tokens per player per frame
 
-        out = self.trans(seq)  # bidirectional: every token sees every other token
+        pad = None
+        if exists is not None:
+            look_exists = exists if look_exists is None else look_exists
+            pad = ~torch.cat([exists[:, 0], torch.stack([exists, look_exists], 3).flatten(1)], 1)  # same order as seq
+            pad[pad.all(1)] = False  # a window with no players at all: nothing to pad, and no NaNs
+        out = self.trans(seq, src_key_padding_mask=pad)  # bidirectional: every token sees every other token
         K = self.players_frame
         return out[:, K:].reshape(
             -1, self.n_frames, K, 2, self.d
-        )  # [B, T, K, pos|look, d]
+        )  # (batch, n_frames, players_frame, position|lookahead, transformer_dim)
 
     def get_rink_state(
-        self, player_x, player_y, off, player_dxs, player_dys, pool="mean"
+        self, player_x, player_y, off, player_dxs, player_dys, pool="mean", exists=None, look_exists=None
     ):
-        # every player's pos_token at frame t = the model's read of the board at t
-        pos_out = self.encode(player_x, player_y, off, player_dxs, player_dys)[
+        # every player's position token in a frame = the model's read of the board in that frame
+        pos_out = self.encode(player_x, player_y, off, player_dxs, player_dys, exists, look_exists)[
             :, :, :, 0
-        ]  # [B, T, K, d]
+        ]  # (batch, n_frames, players_frame, transformer_dim)
         if pool == "mean":
-            return pos_out.mean(2)  # [B, T, d]
+            return pos_out.mean(2)  # (batch, n_frames, transformer_dim)
         if pool == "concat":
-            return pos_out.flatten(2, 3)  # [B, T, K*d], players in input order
-        return pos_out  # [B, T, K, d]
+            return pos_out.flatten(2, 3)  # (batch, n_frames, players_frame * transformer_dim), players in input order
+        return pos_out  # (batch, n_frames, players_frame, transformer_dim)
 
-    def forward(self, player_x, player_y, off, player_dxs, player_dys):
-        pos_out = self.encode(player_x, player_y, off, player_dxs, player_dys)[
+    def forward(self, player_x, player_y, off, player_dxs, player_dys, exists=None, look_exists=None):
+        pos_out = self.encode(player_x, player_y, off, player_dxs, player_dys, exists, look_exists)[
             :, :, :, 0
         ]
         move_logits = self.movement_head(pos_out)  # read moves off each pos_token
